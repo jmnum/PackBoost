@@ -81,7 +81,7 @@ def test_fit_rejects_bad_inputs(mutate):
 
 @pytest.mark.parametrize("kw", [
     dict(nfolds=0), dict(nfolds=256), dict(max_depth=2),
-    dict(max_depth=9), dict(rounds=0), dict(lr=0.0), dict(L2=-1.0),
+    dict(max_depth=11), dict(rounds=0), dict(lr=0.0), dict(L2=-1.0),
     dict(nfeatsets=0), dict(seed=-1), dict(min_child_weight=-1.0),
 ])
 def test_fit_rejects_bad_hyperparams(kw):
@@ -194,3 +194,41 @@ def test_dataframe_input_and_tail_weight_power(tmp_path):
     assert loaded.get_params()["tail_weight_power"] == 1.0
     with pytest.raises(ValueError):
         _small(tail_weight_power=-1.0).fit(X, y)
+
+
+@pytest.mark.parametrize("max_depth", [9, 10])
+@pytest.mark.parametrize("use_des", [False, True])
+def test_fit_predict_depth_9_10_cpu(max_depth, use_des, tmp_path):
+    # Deep path: uint16 leaf codes, uint64 packed codes, 2^D-1 nodes.
+    X, y = _toy(n=1024, f=64)
+    era_ids = np.repeat(np.arange(8), 128).astype(np.int32) if use_des else None
+    # rounds=10 so predict traverses depth 9 (uint16 leaf codes);
+    # nfeatsets=2 keeps the Python cut_des reference tractable.
+    model = _small(rounds=10, max_depth=max_depth, nfeatsets=2)
+    model.fit(X, y, era_ids=era_ids)
+    nodes = (1 << max_depth) - 1
+    assert model.V.shape == (10, 2, 2 * nodes)
+    assert model.I.shape == (10, 2, nodes)
+    pred = model.predict(X)
+    assert pred.shape == (1024,) and np.std(pred) > 0
+    # Deep nodes are actually written once the tree is full depth.
+    assert np.count_nonzero(model.V[-1, :, 2 * (nodes // 2):].numpy()) > 0
+    path = model.save(str(tmp_path / f"deep{max_depth}"))
+    loaded = PackBoost(device="cpu").load(path)
+    assert loaded.max_depth == max_depth
+    assert np.array_equal(loaded.predict(X), pred)
+
+
+def test_prep_vars_packed_dtype_by_depth():
+    pack = PackBoost(device="cpu")
+    for D, dtype in [(6, torch.uint16), (7, torch.uint32), (8, torch.uint32),
+                     (9, torch.uint64), (10, torch.uint64)]:
+        L = torch.zeros((2, D - 1, 16),
+                        dtype=torch.uint8 if D <= 8 else torch.uint16)
+        for d in range(1, D):
+            L[:, d - 1] = (1 << d) - 1  # max leaf code at each depth
+        LE, _ = pack.prep_vars(L, torch.zeros(16, dtype=torch.int32),
+                               torch.zeros(16, dtype=torch.int32))
+        assert LE.dtype == dtype, f"D={D}: {LE.dtype} != {dtype}"
+        # All-ones fields pack to exactly D*(D-1)/2 low bits set.
+        assert int(LE[0, 0]) == (1 << (D * (D - 1) // 2)) - 1

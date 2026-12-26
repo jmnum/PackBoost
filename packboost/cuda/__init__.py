@@ -60,6 +60,7 @@ def _load_extension() -> ModuleType:
         str(src_dir / "cut_des.cu"),
         str(src_dir / "adv.cu"),
         str(src_dir / "repack.cu"),
+        str(src_dir / "depth10.cu"),
     ]
 
     # Method 1: Using platform module

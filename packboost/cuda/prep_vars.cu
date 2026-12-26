@@ -12,15 +12,18 @@ __device__ __forceinline__ int16_t sat_i16_by_mbits(int x){
     return static_cast<int16_t>(x);
   }
   
-template <typename T>
+// LeafT is uint8 for max_depth <= 8 (leaf codes < 256) and uint16
+// for max_depth 9..10 (leaf codes up to 511).  The uint8
+// instantiations are the original kernel, unchanged.
+template <typename LeafT, typename T>
 __global__ void _prep_vars(
-      const uint8_t* __restrict__ L,   // [K, Dm, N], N-contiguous
+      const LeafT* __restrict__ L,     // [K, Dm, N], N-contiguous
       T* __restrict__ LE,              // [K, N]
       const int32_t* __restrict__ Y,   // [N] (Q30)
       const int32_t* __restrict__ P,   // [N] (Q30)
       int16_t* __restrict__ G,         // [N]
       int nfolds,                      // K
-      int max_depth,                   // D = 4..11
+      int max_depth,                   // D = 3..10
       int N,
       int stride)                      // tiles per block
   {
@@ -50,7 +53,7 @@ __global__ void _prep_vars(
 }
   
 std::tuple<torch::Tensor, torch::Tensor>
-prep_vars(torch::Tensor L,  // [K, Dm, N], uint8
+prep_vars(torch::Tensor L,  // [K, Dm, N], uint8 (D<=8) or uint16 (D>8)
             torch::Tensor Y,  // [N], int32 (Q30)
             torch::Tensor P)  // [N], int32 (Q30)
 {

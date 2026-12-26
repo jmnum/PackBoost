@@ -656,12 +656,18 @@ static inline void infer_grid_stride(
  * Launcher
  * ================================================================ */
 
+torch::Tensor h_sm_deep(torch::Tensor XS, torch::Tensor Y,
+                        torch::Tensor LF, int max_depth);
+
 torch::Tensor h_sm(
     torch::Tensor XS,
     torch::Tensor Y,
     torch::Tensor LF,
     int max_depth)
 {
+    if (max_depth > 8)
+        return h_sm_deep(XS, Y, LF, max_depth);
+
     const int nfeatsets =
         static_cast<int>(XS.size(0));
 

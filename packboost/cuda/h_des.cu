@@ -262,6 +262,10 @@ static inline void infer_grid_stride_des(
   stride_out = stride;
 }
 
+torch::Tensor h_des_deep(torch::Tensor XS, torch::Tensor Y,
+                         torch::Tensor LF, torch::Tensor era_ends,
+                         int max_depth);
+
 torch::Tensor h_des(
     torch::Tensor XS,        // [K1, cols_32M] (uint32/int32)
     torch::Tensor Y,         // [N] int16
@@ -275,8 +279,10 @@ torch::Tensor h_des(
   TORCH_CHECK(XS.scalar_type()==torch::kUInt32 || XS.scalar_type()==torch::kInt32,
               "XS must be uint32/int32.");
   TORCH_CHECK(LF.dim()==2 && XS.dim()==2 && Y.dim()==1, "Shapes: XS[K1,cols], Y[N], LF[K1,N].");
-  TORCH_CHECK(max_depth>=3 && max_depth<=8,
-              "h_des supports 3 <= max_depth <= 8 (7 low nodes always written).");
+  TORCH_CHECK(max_depth>=3 && max_depth<=10,
+              "h_des supports 3 <= max_depth <= 10 (7 low nodes always written).");
+  if (max_depth > 8)
+    return h_des_deep(XS, Y, LF, era_ends, max_depth);
 
   const int K1       = (int)XS.size(0);
   const int cols_32M = (int)XS.size(1);

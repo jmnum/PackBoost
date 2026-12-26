@@ -55,15 +55,20 @@ __global__ void _h0_sm(
 }
 
 
+torch::Tensor h0_deep(torch::Tensor G, torch::Tensor LE, int max_depth);
+
 torch::Tensor h0_sm(
     torch::Tensor G,        // [N], int16, CUDA
     torch::Tensor LE,       // [nfolds, N], (u)int16/32/64, CUDA
     int max_depth
 ){
 
+    if (max_depth > 8)
+        return h0_deep(G, LE, max_depth);
+
     const int64_t nfolds64 = LE.size(0);
     const int64_t N64      = LE.size(1);
-    
+
     const int nfolds = static_cast<int>(nfolds64);
     const int N      = static_cast<int>(N64);
 
@@ -251,6 +256,8 @@ torch::Tensor h0_sm_butterfly(
     TORCH_CHECK(G.dim() == 1 && LE.dim() == 2, "G:[N], LE:[nfolds,N].");
     TORCH_CHECK(G.scalar_type() == c10::ScalarType::Short, "G must be int16.");
     TORCH_CHECK(max_depth > 0, "max_depth must be > 0.");
+    if (max_depth > 8)
+        return h0_deep(G, LE, max_depth);
 
     const int64_t nfolds64 = LE.size(0);
     const int64_t N64      = LE.size(1);

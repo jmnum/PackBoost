@@ -169,6 +169,9 @@ __global__ void _h0_des_butterfly(
 }
 
 // ---- Host launcher (pick strides like h0_sm_butterfly; NO n_eras in the grid) ----
+torch::Tensor h0_des_deep(torch::Tensor G, torch::Tensor LE,
+                          torch::Tensor era_ends, int max_depth);
+
 torch::Tensor h0_des_butterfly(
     torch::Tensor G,          // [N], int16, CUDA
     torch::Tensor LE,         // [nfolds, N], (u)int16/32/64 or signed, CUDA
@@ -183,6 +186,8 @@ torch::Tensor h0_des_butterfly(
     TORCH_CHECK(era_ends.scalar_type() == c10::ScalarType::Int,
                 "era_ends must be int32 on device.");
     TORCH_CHECK(max_depth > 0, "max_depth must be > 0.");
+    if (max_depth > 8)
+        return h0_des_deep(G, LE, era_ends, max_depth);
 
     const std::int64_t nfolds64 = LE.size(0);
     const std::int64_t N64      = LE.size(1);

@@ -76,7 +76,7 @@ era_ids = np.repeat(np.arange(50), N_train // 50).astype(np.int32)
 
 model = PackBoost(
     device='cuda',     # falls back to CPU if CUDA not available
-    max_depth=7,       # supported range: 3..8
+    max_depth=7,       # supported range: 3..10
     nfolds=32,         # number of parallel trees
     rounds=200,
     lr=0.07,
@@ -121,7 +121,7 @@ def fit(self, X, y, Xv=None, Yv=None, callbacks=None, feature_name=None,
 * `Xv`, `Yv`: validation features/targets (`int8`/`float32`). Enables online validation updates.
 * `nfolds`: **number of parallel trees built each round** (e.g., 8, 16, 32; range 1–255).
 * `rounds`: boosting rounds (iterations).
-* `max_depth`: tree depth `D` (supported range 3–8).
+* `max_depth`: tree depth `D` (supported range 3–10; depths 9–10 use separate deep histogram kernels, see `packboost/cuda/depth10.cu`).
 * `callbacks`: list of callables `cb(booster)` run at the end of each round.
 * `lr`: learning rate (distributed as `lr / nfolds` internally).
 * `L2`: L2 regularization applied in cut selection.
@@ -198,7 +198,7 @@ model.fit(X_train, y_train, Xv=X_val, Yv=y_val,
 * **Feature bins:** encoding path assumes **5 bins (0–4)**. Roadmap: up to **127 bins**.
 * **GPU tuning:** kernels tuned on **A100**; performance on other GPUs may vary.
 * **Gradient quantization:** `qgrad_bits=12` fixed for now; parameterization planned.
-* **Max depth:** supported up to **8**; **9** in development.
+* **Max depth:** supported up to **10** (depths 9–10 run on separate kernels that avoid node-proportional shared memory; the depth ≤ 8 path is unchanged).
 
 ---
 

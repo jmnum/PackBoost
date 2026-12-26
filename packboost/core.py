@@ -127,12 +127,13 @@ class PackBoost(BaseEstimator, RegressorMixin):
 
     def _validated_hyperparams(self):
         """Validate (and normalise) the current hyperparameters in place."""
-        # nfolds is stored in uint8 schedules (FST); max_depth <= 8 keeps
-        # leaf codes in uint8, and the histogram paths (CPU and CUDA)
-        # unconditionally write nodes up to depth 2, hence >= 3.
+        # nfolds is stored in uint8 schedules (FST); leaf codes are
+        # uint8 up to depth 8 and uint16 at depth 9-10 (separate CUDA
+        # histogram kernels, see cuda/depth10.cu), and the histogram
+        # paths unconditionally write nodes up to depth 2, hence >= 3.
         self.nfolds = _check_int("nfolds", self.nfolds, 1, 255)
         self.rounds = _check_int("rounds", self.rounds, 1, 2**31 - 1)
-        self.max_depth = _check_int("max_depth", self.max_depth, 3, 8)
+        self.max_depth = _check_int("max_depth", self.max_depth, 3, 10)
         self.nfeatsets = _check_int("nfeatsets", self.nfeatsets, 1, 2**31 - 1)
         self.qgrad_bits = _check_int("qgrad_bits", self.qgrad_bits, 1, 30)
         self.seed = _check_int("seed", self.seed, 0, 2**32 - 1)
@@ -638,7 +639,8 @@ class PackBoost(BaseEstimator, RegressorMixin):
             LE |= (field << off)
 
         # Cast to appropriate output dtype
-        out_dtype = torch.uint64 if Dm > 8 else (torch.uint32 if Dm > 6 else torch.uint16)
+        # Packed codes need D*(D-1)/2 bits: uint64 from D=9 (Dm=8).
+        out_dtype = torch.uint64 if Dm >= 8 else (torch.uint32 if Dm >= 6 else torch.uint16)
         LE = LE.to(out_dtype)
     
         # Compute tail-weighted gradients
@@ -751,7 +753,7 @@ class PackBoost(BaseEstimator, RegressorMixin):
         XS : [nfeatsets, 32*M] (uint32/int32), packed features
         Y  : [N]               (int32/int64), target/gradient
         LF : [nfeatsets, N]    (uint16/uint32/uint64), path codes (Murky parity)
-        max_depth: int (<= 7 for the SMEM variant on GPU)
+        max_depth: int (3..10; D > 8 uses the deep kernels in cuda/depth10.cu)
         Returns:
         H: [nfeatsets, (1<<max_depth)-1, 2, 32] int64
             last dim = lane (0..31); channel 0=sum(y*v), 1=count(v)
