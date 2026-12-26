@@ -234,20 +234,22 @@ __global__ void _h_des_sm(
 static inline int ceil_div_int(int a, int b){ return (a + b - 1) / b; }
 
 static inline int choose_warps_that_fit(size_t smem_high, size_t smem_cap) {
-  int wpb = 16;
-  while (wpb > 1) {
-    if (smem_high <= smem_cap) break;
-    wpb >>= 1;
-  }
-  return (wpb < 1) ? 1 : wpb;
+  // The kernel keeps era/segment state (s_era_*, s_nsegs) and sh_high
+  // in block-shared memory and synchronises with __syncwarp plus
+  // __syncthreads() inside the segment loop: it is only correct with
+  // ONE warp per block.  Returning 16 raced warps on different
+  // tiles/eras (correct only when a block's tiles fell in one era).
+  // Privatising per warp is the follow-up; correctness first.
+  (void)smem_high; (void)smem_cap;
+  return 1;
 }
 
 static inline void infer_grid_stride_des(
-    int K1, int cols_32M, int warps_per_block,
+    int K1, int cols_32M, int warps_per_block, int sm_count,
     int& blocks_per_feat_out, int& stride_out)
 {
   // Reuse Murky heuristic
-  const int A100_SCHED = 64 * 103;
+  const int A100_SCHED = 64 * sm_count;  // was hard-coded 64*103 (A100)
   int blocks_per_feat = ceil_div_int(A100_SCHED, warps_per_block);
   blocks_per_feat = ceil_div_int(blocks_per_feat, K1);
   if (blocks_per_feat < 1) blocks_per_feat = 1;
@@ -273,8 +275,8 @@ torch::Tensor h_des(
   TORCH_CHECK(XS.scalar_type()==torch::kUInt32 || XS.scalar_type()==torch::kInt32,
               "XS must be uint32/int32.");
   TORCH_CHECK(LF.dim()==2 && XS.dim()==2 && Y.dim()==1, "Shapes: XS[K1,cols], Y[N], LF[K1,N].");
-  TORCH_CHECK(max_depth>0 && max_depth<=8,
-              "h_des supports max_depth <= 8 (nodes <= 255).");
+  TORCH_CHECK(max_depth>=3 && max_depth<=8,
+              "h_des supports 3 <= max_depth <= 8 (7 low nodes always written).");
 
   const int K1       = (int)XS.size(0);
   const int cols_32M = (int)XS.size(1);
@@ -309,7 +311,8 @@ torch::Tensor h_des(
 
   const int warps_per_block = choose_warps_that_fit(smem_high, smem_cap);
   int blocks_per_feat = 0, stride = 0;
-  infer_grid_stride_des(K1, cols_32M, warps_per_block, blocks_per_feat, stride);
+  infer_grid_stride_des(K1, cols_32M, warps_per_block,
+                        prop->multiProcessorCount, blocks_per_feat, stride);
 
   dim3 grid (K1, blocks_per_feat, 1);
   dim3 block(warps_per_block * 32, 1, 1);

@@ -149,5 +149,8 @@ torch::Tensor et_sample_1b(torch::Tensor X,
         bF, M, nfeatsets, round,
         stride);
 
+    const auto err = cudaGetLastError();
+    TORCH_CHECK(err == cudaSuccess, "et_sample_1b kernel launch failed: ",
+                cudaGetErrorString(err));
     return XS;
 }

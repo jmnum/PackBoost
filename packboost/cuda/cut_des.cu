@@ -183,6 +183,7 @@ extern "C" __global__ void cut_des_cuda_kernel(
       }
     }
 
+    if (dir_w == -INFINITY) continue;  // no valid candidate: write nothing (CPU parity)
     const unsigned m_dir = __ballot_sync(FULL_MASK, best_dir[fold] == dir_w);
     const unsigned m_s   = __ballot_sync(FULL_MASK, best_sbit[fold] == sb_w);
     const unsigned msk   = m_dir & m_s;
@@ -235,6 +236,10 @@ void cut_des_cuda_launcher(
   TORCH_CHECK(H.size(3)==2 && H.size(4)==32, "H must be [..., 2, 32]");
 
   const int K0       = (int)H0.size(0);
+  TORCH_CHECK(K0 <= CUTCUDA_MAX_FOLDS,
+              "K0=", K0, " exceeds CUTCUDA_MAX_FOLDS=", CUTCUDA_MAX_FOLDS,
+              " (cut_des kernel scratch arrays are sized for at most ",
+              CUTCUDA_MAX_FOLDS, " folds)");
   TORCH_CHECK(H0.size(1)==nodes && H0.size(2)==E && H0.size(3)==2, "H0 must be [K0,nodes,E,2]");
 
   TORCH_CHECK((int)V.size(0)==rounds && (int)V.size(1)==K0 && (int)V.size(2)==2*nodes, "V bad shape");

@@ -15,210 +15,115 @@ __global__ void advance_and_predict_kernel(
     LeafT*        __restrict__ L_new,   // [K0, Dm, N]
     const int32_t* __restrict__ V,      // [rounds, K0, 2*nodes]
     const uint16_t* __restrict__ I,     // [rounds, K0, nodes]
-
-    int N,
-    int R,
-    int M,
-    int K0,
-    int Dm,
-    int nodes,
-    int rounds,
-    int tree_set,
+    int N, int R, int M, int K0, int Dm, int nodes,
+    int rounds, int tree_set,
     int stride)
 {
     const int tree_fold = blockIdx.x;
-    const int depth     = blockIdx.y;
     const int iblk      = blockIdx.z;
     const int wi        = threadIdx.x;
 
     if (wi >= WARP_SIZE || tree_fold >= K0)
         return;
 
-    /*
-     * Same tree/fold bases as the original kernel.
-     */
     const size_t Vbase =
-        ((size_t)tree_set * (size_t)K0 +
-         (size_t)tree_fold)
+        ((size_t)tree_set * (size_t)K0 + (size_t)tree_fold)
         * (size_t)(2 * nodes);
 
     const size_t Ibase =
-        ((size_t)tree_set * (size_t)K0 +
-         (size_t)tree_fold)
+        ((size_t)tree_set * (size_t)K0 + (size_t)tree_fold)
         * (size_t)nodes;
 
     /*
-     * Exact same depth behavior as the original.
-     *
-     * grid.y already contains only valid depths, but keep
-     * this definition here for complete compatibility.
+     * IMPORTANT:
+     * Keep the exact same depth definition as the original kernel.
      */
-    const int depths =
-        min(tree_set + 1, Dm + 1);
-
-    if (depth >= depths)
-        return;
-
+    const int depths = min(tree_set + 1, Dm + 1);
 
     /*
-     * Each warp processes consecutive groups of 32 samples.
+     * One local accumulator for all depths.
+     *
+     * Previously:
+     *
+     *     atomicAdd(&P[k], add);
+     *
+     * was executed once per depth.
+     *
+     * Now all contributions for this sample are accumulated locally
+     * and only one atomicAdd is performed.
      */
+    int p_add = 0;
+
     for (int j = 0; j < stride; ++j) {
 
-        const int k =
-            32 * (stride * iblk + j) + wi;
+        const int k = 32 * (stride * iblk + j) + wi;
 
         if (k >= N)
             continue;
 
+        /*
+         * Reset accumulator for this sample.
+         */
+        p_add = 0;
 
         /*
-         * Previous leaf.
+         * Preserve the original depth traversal exactly.
          */
-        uint16_t leaf_prev = 0;
+        for (int depth = 0; depth < depths; ++depth) {
 
-        if (depth > 0) {
+            uint16_t leaf_prev = 0;
 
-            const size_t off_old =
-                (((size_t)tree_fold * (size_t)Dm)
-                 + (size_t)(depth - 1))
-                * (size_t)N
-                + (size_t)k;
+            if (depth > 0) {
+                const size_t off_old =
+                    (((size_t)tree_fold * (size_t)Dm)
+                     + (size_t)(depth - 1))
+                    * (size_t)N
+                    + (size_t)k;
 
-            leaf_prev =
-                (uint16_t)L_old[off_old];
-        }
+                leaf_prev = (uint16_t)L_old[off_old];
+            }
 
+            const int lo =
+                (int)leaf_prev + ((1 << depth) - 1);
 
-        /*
-         * Current node.
-         */
-        const int lo =
-            (int)leaf_prev +
-            ((1 << depth) - 1);
+            const uint16_t li =
+                I[Ibase + (size_t)lo];
 
+            const uint32_t word =
+                X[(size_t)li * (size_t)M + (size_t)(k >> 5)];
 
-        /*
-         * Feature / bitplane selected by this node.
-         */
-        const uint16_t li =
-            I[Ibase + (size_t)lo];
+            const uint32_t bit =
+                (word >> (k & 31)) & 1u;
 
+            const uint16_t leaf_new =
+                (uint16_t)((leaf_prev << 1) | (uint16_t)bit);
 
-        /*
-         * All 32 lanes of a warp process consecutive samples.
-         *
-         * Therefore k >> 5 is identical for all active lanes
-         * of this warp.
-         */
-        const int word_idx = k >> 5;
-        const int bit_idx  = k & 31;
+            if (depth < Dm) {
+                const size_t off_new =
+                    (((size_t)tree_fold * (size_t)Dm)
+                     + (size_t)depth)
+                    * (size_t)N
+                    + (size_t)k;
 
+                L_new[off_new] = (LeafT)leaf_new;
+            }
 
-        /*
-         * ---------------------------------------------------------
-         * T4 OPTIMIZATION
-         *
-         * Several lanes can have the same `li`.
-         *
-         * Instead of every lane independently loading:
-         *
-         *     X[li * M + word_idx]
-         *
-         * group lanes having the same `li`.
-         *
-         * Only the first lane of each group performs the global
-         * memory load, then broadcasts the result to the group.
-         *
-         * At depth 0 there is only one `li`, so a warp needs
-         * only one X load instead of up to 32.
-         * ---------------------------------------------------------
-         */
+            const size_t idx =
+                (size_t)(2 * lo + 1 - (int)bit);
 
-        const unsigned active =
-            __activemask();
-
-        const unsigned match =
-            __match_any_sync(
-                active,
-                (unsigned)li
-            );
-
-        const int leader =
-            __ffs(match) - 1;
-
-        uint32_t word = 0;
-
-        if (wi == leader) {
-
-            word =
-                X[(size_t)li * (size_t)M +
-                  (size_t)word_idx];
+            /*
+             * Accumulate locally instead of doing an atomicAdd here.
+             */
+            p_add += V[Vbase + idx];
         }
 
         /*
-         * Broadcast X word to all lanes having the same li.
+         * ONE atomic operation per sample instead of
+         * one atomic operation per depth.
          */
-        word =
-            __shfl_sync(
-                match,
-                word,
-                leader
-            );
-
-
-        /*
-         * Extract bit.
-         */
-        const uint32_t bit =
-            (word >> bit_idx) & 1u;
-
-
-        /*
-         * New leaf.
-         */
-        const uint16_t leaf_new =
-            (uint16_t)(
-                (leaf_prev << 1) |
-                (uint16_t)bit
-            );
-
-
-        /*
-         * Save leaf for next boosting round.
-         */
-        if (depth < Dm) {
-
-            const size_t off_new =
-                (((size_t)tree_fold * (size_t)Dm)
-                 + (size_t)depth)
-                * (size_t)N
-                + (size_t)k;
-
-            L_new[off_new] =
-                (LeafT)leaf_new;
+        if (p_add != 0) {
+            atomicAdd(&P[k], p_add);
         }
-
-
-        /*
-         * Prediction contribution.
-         *
-         * Keep the original atomic behavior.
-         */
-        const size_t idx =
-            (size_t)(
-                2 * lo +
-                1 -
-                (int)bit
-            );
-
-        const int add =
-            V[Vbase + idx];
-
-        atomicAdd(
-            &P[k],
-            add
-        );
     }
 }
 
@@ -232,47 +137,42 @@ static void launch_advpred(
     torch::Tensor I,
     int tree_set)
 {
-    const int N =
-        (int)P.size(0);
+    const int N = (int)P.size(0);
+    const int R = (int)X.size(0);
+    const int M = (int)X.size(1);
 
-    const int R =
-        (int)X.size(0);
+    const int rounds = (int)V.size(0);
+    const int K0     = (int)V.size(1);
+    const int nodes2 = (int)V.size(2);
+    const int nodes  = nodes2 / 2;
 
-    const int M =
-        (int)X.size(1);
-
-    const int rounds =
-        (int)V.size(0);
-
-    const int K0 =
-        (int)V.size(1);
-
-    const int nodes2 =
-        (int)V.size(2);
-
-    const int nodes =
-        nodes2 / 2;
-
-    const int Dm =
-        (int)L_old.size(1);
-
+    const int Dm = (int)L_old.size(1);
 
     /*
-     * Same depth calculation as the original kernel.
+     * Same depth count as the original implementation.
      */
     const int depths =
-        std::min(
-            tree_set + 1,
-            Dm + 1
-        );
-
+        std::min(tree_set + 1, Dm + 1);
 
     /*
-     * Keep EXACTLY the original decomposition.
+     * Keep the existing z decomposition.
      *
-     * This is important for T4 performance.
+     * Each warp processes a contiguous set of samples.
      */
-    const int zblocks = 512;
+    TORCH_CHECK(tree_set >= 0 && tree_set < rounds,
+                "tree_set=", tree_set, " out of range [0, ", rounds, ")");
+    TORCH_CHECK(nodes2 % 2 == 0 && nodes > 0,
+                "V last dim must be 2*nodes, got ", nodes2);
+    TORCH_CHECK((int)L_old.size(0) == K0 && (int)L_new.size(0) == K0,
+                "L_old/L_new first dim must equal nfolds=", K0);
+    TORCH_CHECK((int)I.size(0) == rounds && (int)I.size(1) == K0
+                && (int)I.size(2) == nodes,
+                "I must be [rounds, nfolds, nodes]");
+
+    // Cap z blocks at what N needs: a fixed 512 launched mostly
+    // empty warps on small N (predict on a few rows).
+    const int warps_needed = (N + 31) / 32;
+    const int zblocks = std::min(512, std::max(1, warps_needed));
 
     int stride =
         (N + (zblocks * 32) - 1)
@@ -281,107 +181,67 @@ static void launch_advpred(
     if (stride < 1)
         stride = 1;
 
-    const int gz =
-        std::max(1, zblocks);
-
+    const int gz = zblocks;
 
     /*
      * IMPORTANT:
      *
-     * One block/warp per:
+     * depth is now handled inside the kernel.
      *
-     *     tree_fold
-     *     depth
-     *     sample tile
+     * Before:
+     *     grid = [K0, depths, gz]
      *
-     * This is the structure of the original fast version.
+     * Now:
+     *     grid = [K0, 1, gz]
+     *
+     * This allows one thread to accumulate all depth
+     * contributions before the single atomicAdd.
      */
     const dim3 grid(
         (unsigned)K0,
-        (unsigned)depths,
+        1,
         (unsigned)gz
     );
 
-    const dim3 block(
-        WARP_SIZE
-    );
+    const dim3 block(WARP_SIZE);
 
     auto stream =
         at::cuda::getCurrentCUDAStream();
 
-
-    /*
-     * uint8 path -- usual case for D <= 8.
-     */
     if (L_old.scalar_type() == at::kByte &&
         L_new.scalar_type() == at::kByte) {
 
         advance_and_predict_kernel<uint8_t>
             <<<grid, block, 0, stream.stream()>>>(
                 P.data_ptr<int32_t>(),
-
                 reinterpret_cast<const uint32_t*>(
-                    X.data_ptr()
-                ),
-
+                    X.data_ptr()),
                 L_old.data_ptr<uint8_t>(),
                 L_new.data_ptr<uint8_t>(),
-
                 V.data_ptr<int32_t>(),
-
                 reinterpret_cast<const uint16_t*>(
-                    I.data_ptr<uint16_t>()
-                ),
+                    I.data_ptr<uint16_t>()),
+                N, R, M, K0, Dm, nodes,
+                rounds, tree_set, stride);
 
-                N,
-                R,
-                M,
-                K0,
-                Dm,
-                nodes,
-                rounds,
-                tree_set,
-                stride
-            );
     }
-
-
-    /*
-     * uint16 path for deeper trees.
-     */
     else if (L_old.scalar_type() == at::kShort &&
              L_new.scalar_type() == at::kShort) {
 
         advance_and_predict_kernel<uint16_t>
             <<<grid, block, 0, stream.stream()>>>(
                 P.data_ptr<int32_t>(),
-
                 reinterpret_cast<const uint32_t*>(
-                    X.data_ptr()
-                ),
-
+                    X.data_ptr()),
                 L_old.data_ptr<uint16_t>(),
                 L_new.data_ptr<uint16_t>(),
-
                 V.data_ptr<int32_t>(),
-
                 reinterpret_cast<const uint16_t*>(
-                    I.data_ptr<uint16_t>()
-                ),
+                    I.data_ptr<uint16_t>()),
+                N, R, M, K0, Dm, nodes,
+                rounds, tree_set, stride);
 
-                N,
-                R,
-                M,
-                K0,
-                Dm,
-                nodes,
-                rounds,
-                tree_set,
-                stride
-            );
     }
-
-
     else {
 
         TORCH_CHECK(
@@ -390,6 +250,11 @@ static void launch_advpred(
             "uint16 (torch.int16 payload)"
         );
     }
+
+    const auto err = cudaGetLastError();
+    TORCH_CHECK(err == cudaSuccess,
+                "advance_and_predict_kernel launch failed: ",
+                cudaGetErrorString(err));
 }
 
 

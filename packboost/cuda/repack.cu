@@ -101,7 +101,7 @@ void repack_trees_for_features_cuda(
     const int max_depth  = static_cast<int>(FST.size(2));
     const int nfolds     = static_cast<int>(LE.size(0));
     const int N          = static_cast<int>(LE.size(1));
-    const int grid_y     = 1024;
+    const int grid_y     = std::min(1024, std::max(1, (N + 31) / 32));
 
     // Murky parity: inner 'stride' iters over N per (ti), warped by 32
     int inner_stride = (N + (grid_y * 32) - 1) / (grid_y * 32);
@@ -132,9 +132,11 @@ void repack_trees_for_features_cuda(
                 );
             break;
         }
-        case at::kInt: // NOTE: if you use signed int32, change your tensor to kUInt32
-        case at::kLong: // signed long not supported for bit packing here
-            break;
+        case at::kInt:
+        case at::kLong:
+            TORCH_CHECK(false,
+                "Unsupported packed dtype for LE/LF: signed int32/int64 "
+                "would silently skip repacking. Use uint16/uint32/uint64.");
         case torch::kUInt32: { // uint32
             size_t trees_bytes = static_cast<size_t>(nfolds) * 32 * sizeof(uint32_t);
             size_t smem = fst_bytes + trees_bytes;
@@ -167,4 +169,7 @@ void repack_trees_for_features_cuda(
         default:
             TORCH_CHECK(false, "Unsupported packed dtype for LE/LF. Use uint16/uint32/uint64.");
     }
+    const auto err = cudaGetLastError();
+    TORCH_CHECK(err == cudaSuccess, "repack kernel launch failed: ",
+                cudaGetErrorString(err));
 }

@@ -5,7 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "packboost"
 version = "1.0"
-dependencies = ["torch", "scikit-learn", "numpy", "pandas"]
+requires-python = ">=3.11"
+dependencies = ["torch", "scikit-learn", "numpy"]
 
 [project.optional-dependencies]
 dev = [

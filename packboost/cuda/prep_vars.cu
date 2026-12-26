@@ -102,5 +102,8 @@ prep_vars(torch::Tensor L,  // [K, Dm, N], uint8
       _prep_vars<uint16_t><<<grid, block, 0, stream.stream()>>>(Lp, LEp, Yp, Pp, Gp, nfolds, max_depth, N, stride);
     }
   
+    const auto err = cudaGetLastError();
+    TORCH_CHECK(err == cudaSuccess, "prep_vars kernel launch failed: ",
+                cudaGetErrorString(err));
     return {LE, G};
 }
