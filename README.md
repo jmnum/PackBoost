@@ -35,7 +35,7 @@ source .venv/bin/activate
 
 # 2) Install deps (pin your torch/cuda as needed)
 pip install --upgrade pip
-pip install git+https://github.com/Pranshu-Bahadur/PackBoost.git
+pip install git+https://github.com/jmnum/PackBoost.git@rebuilding-v1
 pip install torch --index-url https://download.pytorch.org/whl/cu126 
 
 ```
@@ -44,41 +44,56 @@ pip install torch --index-url https://download.pytorch.org/whl/cu126
 
 * If you need to set CUDA archs:
   `export TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9"` (adjust for your GPU).
-* First import will trigger a JIT compile of the C++/CUDA extension.
+* The C++/CUDA extension is JIT-compiled on first CUDA use (importing
+  `packboost.core` alone does not build anything, so CPU-only use works
+  without a CUDA toolkit).
 
 ---
 
-## Quickstart (tiny, runs in seconds)
+## Quickstart (tiny, GPU; CPU fallback works but is much slower)
 
-PackBoost expects **int8 binned features** in the range **0–4** (5 bins). Use your own quantizer or a helper.
+PackBoost expects **int8 binned features** in the range **0–4** (5 bins) and
+**float32 targets with |y| < 2** (targets are stored as Q30 fixed-point).
+Use your own quantizer or a helper. Hyperparameters go to the constructor
+(sklearn convention: `get_params`/`clone` work); `fit` also accepts them as
+overrides.
 
 ```python
 import numpy as np
-from packboost.core import PackBoost   # ensure this matches your public API
+from packboost.core import PackBoost
 
-# Small toy data for a fast first run
-N_train, N_test, F = 10_000, 1_000, 100
-X_train = np.random.randint(0, 5, (N_train, F), dtype=np.int8)   # 5 bins (0–4)
-y_train = np.random.randn(N_train).astype(np.float32)
-X_test  = np.random.randint(0, 5, (N_test,  F), dtype=np.int8)
+# Small toy data for a fast first run.
+# Note: 4*F must be >= 32*nfeatsets (feature sampling without replacement).
+N_train, N_test, F = 10_000, 1_000, 1_000
+rng = np.random.RandomState(0)
+X_train = rng.randint(0, 5, (N_train, F), dtype=np.int8)   # 5 bins (0-4)
+y_train = (rng.randn(N_train) * 0.3).astype(np.float32)    # |y| < 2 required
+X_test  = rng.randint(0, 5, (N_test,  F), dtype=np.int8)
 
-# Optional: era IDs for DES (e.g., integers by date bucket)
-era_ids = np.random.randint(0, 50, N_train).astype(np.int32)
+# Optional era IDs for DES: must be sorted so each era is one contiguous
+# block of rows (labels need not be consecutive integers).
+era_ids = np.repeat(np.arange(50), N_train // 50).astype(np.int32)
 
 model = PackBoost(
     device='cuda',     # falls back to CPU if CUDA not available
-    max_depth=7,
-    nfolds=32,         # <-- number of parallel trees
+    max_depth=7,       # supported range: 3..8
+    nfolds=32,         # number of parallel trees
+    rounds=200,
     lr=0.07,
-    L2=1e5            
+    L2=1e5,
+    seed=42,           # fully determines both feature schedules
 )
 
-model.fit(X_train, y_train, rounds=200, era_ids=None)  # era_ids=None disables DES
+model.fit(X_train, y_train, era_ids=era_ids)  # era_ids=None disables DES
 
 pred_q30 = model.predict(X_test)                # int32 in Q30 fixed-point
 pred = pred_q30.astype(np.float64) / (1 << 30)  # convert to float
 print(pred[:5])
+
+model.save("packboost_model")                   # writes packboost_model.pth
+model2 = PackBoost(device='cuda').load("packboost_model.pth")
 ```
+
 ---
 
 ## API
@@ -86,46 +101,40 @@ print(pred[:5])
 ### `PackBoost.fit(...)`
 
 ```python
-def fit(self,
-        X: np.ndarray, y: np.ndarray,
-        Xv: np.ndarray = None, Yv: np.ndarray = None,
-        nfolds: int = 8,
-        rounds: int = 10_000,
-        max_depth: int = 7,
-        callbacks: list = None,
-        *,
-        lr: float = 0.07,
-        L2: float = 100_000.0,
-        nfeatsets: int = 32,
-        qgrad_bits: int = 12,
-        seed: int = 42,
-        era_ids: np.ndarray | None = None) -> "PackBoost"
+PackBoost(device='cuda', comment='', nfolds=8, rounds=10_000, max_depth=7,
+          lr=0.07, L2=100_000.0, min_child_weight=20.0, min_split_gain=0.0,
+          nfeatsets=32, qgrad_bits=12, seed=42)
+
+def fit(self, X, y, Xv=None, Yv=None, callbacks=None, feature_name=None,
+        era_ids=None, **hyperparameter_overrides) -> "PackBoost"
+# Any constructor hyperparameter may also be passed to fit(); it then
+# overrides (and updates) the constructor value.
 ```
 
 **Required**
 
 * `X`: `np.int8` array of shape `[N, F]`, **binned features in [0, 4]**.
-* `y`: `np.float32` array of shape `[N]`, targets (converted internally to Q30 `int32`).
+* `y`: `np.float32` array of shape `[N]`, targets with **|y| < 2** (converted internally to Q30 `int32`; larger values would wrap).
 
 **Optional / defaults**
 
 * `Xv`, `Yv`: validation features/targets (`int8`/`float32`). Enables online validation updates.
-* `nfolds`: **number of parallel trees built each round** (e.g., 8, 16, 32).
+* `nfolds`: **number of parallel trees built each round** (e.g., 8, 16, 32; range 1–255).
 * `rounds`: boosting rounds (iterations).
-* `max_depth`: tree depth `D` (supports up to 8 currently).
+* `max_depth`: tree depth `D` (supported range 3–8).
 * `callbacks`: list of callables `cb(booster)` run at the end of each round.
 * `lr`: learning rate (distributed as `lr / nfolds` internally).
 * `L2`: L2 regularization applied in cut selection.
 * `nfeatsets`: **feature-set multiplicity per round**; controls how many independent 32-lane bit-schedules you sample (`et_sample_1b`). Shapes: XS is `[nfeatsets, 32*M]`.
 * `qgrad_bits`: gradient quantization bits (currently fixed at 12).
-* `seed`: RNG for schedules.
-* `era_ids`: `np.ndarray[int]` of length `N` (sorted by time). When provided, **DES** path is used (era boundaries are inferred; single-era if omitted).
+* `seed`: RNG for both schedules (numpy feature schedule and torch fold schedule); same seed + same data + same device ⇒ identical model.
+* `era_ids`: integer array of length `N`, **sorted non-decreasing** so each era is one contiguous block of rows (labels need not be consecutive). When provided, **DES** path is used (era boundaries are inferred; single-era if omitted). Unsorted era_ids are rejected.
 
 **Returns**: the fitted `PackBoost` instance.
 
 **Constraints & behavior**
 
-* **Dtypes are enforced**: `assert X.dtype == np.int8 and y.dtype == np.float32` (same for `Xv`, `Yv`).
+* **Inputs are validated** (same for `Xv`, `Yv`): dtypes `int8`/`float32`, shapes, `X` values in [0, 4], finite `y` with |y| < 2, hyperparameter ranges, sorted `era_ids`. Violations raise `TypeError`/`ValueError` before any compute.
 * Bit-packing requires `4*F < 2**16` (schedule dtype is `uint16`).
 * Device selection: if `device='cuda'` but CUDA is unavailable, training falls back to CPU.
 * **DES** uses computed `era_ends`; non-DES path treats the dataset as a single era.
@@ -145,19 +154,15 @@ class LoggingCallback:
                 yv = booster.Yv.detach().cpu().numpy()
                 print(f"[round {t}] val_mean={pv.mean():.6f}")
 
-model.fit(
-    X_train, y_train,
-    Xv=X_val, Yv=y_val,
-    nfolds=32, rounds=2000, max_depth=7,
-    lr=0.07, L2=1e5, nfeatsets=32,
-    era_ids=era_ids,
-    callbacks=[LoggingCallback(every=250)]
-)
+model = PackBoost(device='cuda', nfolds=32, rounds=2000, max_depth=7,
+                  lr=0.07, L2=1e5, nfeatsets=32)
+model.fit(X_train, y_train, Xv=X_val, Yv=y_val,
+          era_ids=era_ids, callbacks=[LoggingCallback(every=250)])
 ```
 
 ### `PackBoost.predict(X) -> np.ndarray[int32]`
 
-* Input `X`: `np.int8` in `[0,4]`, shape `[N, F]`.
+* Input `X`: `np.int8` (or torch int8) in `[0,4]`, shape `[N, F]` with the same `F` as training (checked).
 * Returns: `int32` Q30 predictions; convert with `/ (1<<30)`.
 
 ---
@@ -201,7 +206,8 @@ model.fit(
 
 ```bash
 pip install pytest
-pytest -q tests/test_cuda_kernels.py
+pytest -q tests/test_cpu_convention.py tests/test_cpu_api.py  # CPU only
+pytest -q tests/test_cuda_kernels.py  # requires CUDA
 # Parity tests compare CUDA kernels vs the vectorized CPU reference.
 ```
 

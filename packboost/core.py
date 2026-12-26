@@ -4,48 +4,208 @@ from sklearn.base import BaseEstimator, RegressorMixin
 from torch import Tensor
 import torch.nn.functional as Fn
 
+import math
 import os
 
-print('Installing kernels...')
-from packboost.cuda import kernels
-print('kernels successfully Installed!')
+_kernels = None
+
+
+def _load_kernels():
+    """Import (and JIT-compile) the CUDA extension on first CUDA use.
+
+    Importing this module must stay side-effect free: a pure-CPU user
+    should not pay the CUDA build, and nothing should print at import.
+    """
+    global _kernels
+    if _kernels is None:
+        from packboost.cuda import kernels
+
+        _kernels = kernels
+    return _kernels
+
+
+def _check_int(name, value, lo, hi):
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    value = int(value)
+    if not lo <= value <= hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}], got {value}")
+    return value
+
+
+def _check_float(name, value, lo=None, exclusive_lo=False):
+    if isinstance(value, bool) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError(f"{name} must be a number, got {type(value).__name__}")
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value}")
+    if lo is not None and (value <= lo if exclusive_lo else value < lo):
+        op = ">" if exclusive_lo else ">="
+        raise ValueError(f"{name} must be {op} {lo}, got {value}")
+    return value
+
+
+def _validate_X(X, name="X", n_features=None):
+    if not isinstance(X, np.ndarray):
+        raise TypeError(f"{name} must be a numpy array, got {type(X).__name__}")
+    if X.dtype != np.int8:
+        raise TypeError(f"{name} must have dtype int8, got {X.dtype}")
+    if X.ndim != 2:
+        raise ValueError(f"{name} must be 2-D [N, F], got shape {X.shape}")
+    n, f = X.shape
+    if n == 0 or f == 0:
+        raise ValueError(f"{name} must be non-empty, got shape {X.shape}")
+    if n_features is not None and f != n_features:
+        raise ValueError(
+            f"{name} has {f} features, expected {n_features}"
+        )
+    lo, hi = int(X.min()), int(X.max())
+    if lo < 0 or hi > 4:
+        raise ValueError(
+            f"{name} values must be binned in [0, 4], got range [{lo}, {hi}]"
+        )
+    return n, f
+
+
+def _validate_y(y, name, n):
+    if not isinstance(y, np.ndarray):
+        raise TypeError(f"{name} must be a numpy array, got {type(y).__name__}")
+    if y.dtype != np.float32:
+        raise TypeError(f"{name} must have dtype float32, got {y.dtype}")
+    if y.ndim != 1 or y.shape[0] != n:
+        raise ValueError(f"{name} must have shape ({n},), got {y.shape}")
+    if not np.isfinite(y).all():
+        raise ValueError(f"{name} must contain only finite values")
+    # Targets are stored as Q30 int32: |y| >= 2 would wrap around.
+    if np.abs(y).max(initial=0.0) >= 2.0:
+        raise ValueError(f"{name} values must satisfy |y| < 2 (Q30 int32 range)")
 
 
 class PackBoost(BaseEstimator, RegressorMixin):
-    def __init__(self, device='cuda',comment=""):
+    """Gradient boosting on int8 features binned in [0, 4].
+
+    Hyperparameters live on the constructor (sklearn convention, so
+    ``get_params``/``clone`` work); ``fit`` accepts the same names as
+    optional overrides for backwards compatibility.  An override passed
+    to ``fit`` updates the corresponding attribute, so ``get_params``
+    after a fit describes the model that was actually trained.
+    """
+
+    def __init__(
+        self,
+        device="cuda",
+        comment="",
+        nfolds=8,
+        rounds=10_000,
+        max_depth=7,
+        lr=0.07,
+        L2=100_000.0,
+        min_child_weight=20.0,
+        min_split_gain=0.0,
+        nfeatsets=32,
+        qgrad_bits=12,
+        seed=42,
+    ):
         self.device = device
-        self.nfeatsets = 32
-        self.feature_name = None
         self.comment = comment
+        self.nfolds = nfolds
+        self.rounds = rounds
+        self.max_depth = max_depth
+        self.lr = lr
+        self.L2 = L2
+        self.min_child_weight = min_child_weight
+        self.min_split_gain = min_split_gain
+        self.nfeatsets = nfeatsets
+        self.qgrad_bits = qgrad_bits
+        self.seed = seed
+        self.feature_name = None
+
+    def _validated_hyperparams(self):
+        """Validate (and normalise) the current hyperparameters in place."""
+        # nfolds is stored in uint8 schedules (FST); max_depth <= 8 keeps
+        # leaf codes in uint8, and the histogram paths (CPU and CUDA)
+        # unconditionally write nodes up to depth 2, hence >= 3.
+        self.nfolds = _check_int("nfolds", self.nfolds, 1, 255)
+        self.rounds = _check_int("rounds", self.rounds, 1, 2**31 - 1)
+        self.max_depth = _check_int("max_depth", self.max_depth, 3, 8)
+        self.nfeatsets = _check_int("nfeatsets", self.nfeatsets, 1, 2**31 - 1)
+        self.qgrad_bits = _check_int("qgrad_bits", self.qgrad_bits, 1, 30)
+        self.seed = _check_int("seed", self.seed, 0, 2**32 - 1)
+        self.lr = _check_float("lr", self.lr, lo=0.0, exclusive_lo=True)
+        self.L2 = _check_float("L2", self.L2, lo=0.0)
+        self.min_child_weight = _check_float(
+            "min_child_weight", self.min_child_weight, lo=0.0
+        )
+        self.min_split_gain = _check_float(
+            "min_split_gain", self.min_split_gain, lo=0.0
+        )
 
     def fit(self,
             X: np.ndarray, y: np.ndarray,
             Xv: np.ndarray = None, Yv: np.ndarray = None,
-            nfolds: int = 8,
-            rounds: int = 10_000,
-            max_depth: int = 7,
+            nfolds: int = None,
+            rounds: int = None,
+            max_depth: int = None,
             callbacks: list = None,
             feature_name: list = None,
             *,
-            lr: float = 0.07,
-            L2: float = 100_000.0,
-            min_child_weight: float = 20.0,
-            min_split_gain: float = 0.0,
-            nfeatsets: int = 32,
-            qgrad_bits: int = 12,
-            seed: int = 42,
+            lr: float = None,
+            L2: float = None,
+            min_child_weight: float = None,
+            min_split_gain: float = None,
+            nfeatsets: int = None,
+            qgrad_bits: int = None,
+            seed: int = None,
             era_ids: np.ndarray | None = None):
-        assert X.dtype == np.int8 and y.dtype == np.float32
-        device = torch.device(self.device if (self.device != "cuda" or torch.cuda.is_available()) else "cpu")
+        """Fit on int8 features binned in [0, 4] and float32 targets |y| < 2.
+
+        Hyperparameters default to the constructor values; any value
+        passed here overrides (and updates) the constructor attribute.
+        ``era_ids``, when given, must be sorted non-decreasing so each
+        era is one contiguous block of rows (DES); the era labels
+        themselves need not be consecutive integers.
+        """
+        # ---------- hyperparameters: constructor defaults + overrides ----------
+        for name, value in (
+            ("nfolds", nfolds), ("rounds", rounds), ("max_depth", max_depth),
+            ("lr", lr), ("L2", L2), ("min_child_weight", min_child_weight),
+            ("min_split_gain", min_split_gain), ("nfeatsets", nfeatsets),
+            ("qgrad_bits", qgrad_bits), ("seed", seed),
+        ):
+            if value is not None:
+                setattr(self, name, value)
+        self._validated_hyperparams()
+        nfolds, rounds, max_depth = self.nfolds, self.rounds, self.max_depth
+        lr, L2 = self.lr, self.L2
+        min_child_weight, min_split_gain = (
+            self.min_child_weight, self.min_split_gain
+        )
+        nfeatsets, qgrad_bits, seed = self.nfeatsets, self.qgrad_bits, self.seed
+
+        # ---------- input validation ----------
+        N, F = _validate_X(X, "X")
+        _validate_y(y, "y", N)
+        if (Xv is None) != (Yv is None):
+            raise ValueError("Xv and Yv must be given together")
+        if Xv is not None:
+            Nv, _ = _validate_X(Xv, "Xv", n_features=F)
+            _validate_y(Yv, "Yv", Nv)
+        if feature_name is not None and len(feature_name) != F:
+            raise ValueError(
+                f"feature_name has {len(feature_name)} entries, expected {F}"
+            )
         callbacks = [] if callbacks is None else callbacks
+        for cb in callbacks:
+            if not callable(cb):
+                raise TypeError(f"callbacks must be callable, got {cb!r}")
+
+        device = torch.device(self.device if (self.device != "cuda" or torch.cuda.is_available()) else "cpu")
 
         # ---------- meta ----------
         self.feature_name = feature_name
-        self.nfeatsets = int(nfeatsets)
-        self.nfolds    = int(nfolds)
-        self.max_depth = int(max_depth)
-        self.min_child_weight = float(min_child_weight)
-        self.min_split_gain   = float(min_split_gain)
+        self.n_features_ = int(F)
 
         D   = self.max_depth
         Dm  = max(D - 1, 0)
@@ -54,14 +214,25 @@ class PackBoost(BaseEstimator, RegressorMixin):
         leaf_dtype = (torch.uint8 if D <= 8 else torch.uint16)
 
         # ---------- eras -> era_ends ----------
-        N, F = X.shape
         self.train_N = int(N)
         if era_ids is None:
             ends_np = np.array([N], dtype=np.int32)   # single era
             use_des = False
         else:
             e_np = era_ids if isinstance(era_ids, np.ndarray) else np.asarray(era_ids)
-            assert e_np.shape[0] == N
+            if e_np.ndim != 1 or e_np.shape[0] != N:
+                raise ValueError(
+                    f"era_ids must have shape ({N},), got {e_np.shape}"
+                )
+            if not np.issubdtype(e_np.dtype, np.integer):
+                raise TypeError(
+                    f"era_ids must have an integer dtype, got {e_np.dtype}"
+                )
+            if np.any(e_np[1:] < e_np[:-1]):
+                raise ValueError(
+                    "era_ids must be sorted non-decreasing so each era is "
+                    "one contiguous block of rows (DES assumption)"
+                )
             change = np.flatnonzero(e_np[1:] != e_np[:-1]) + 1
             ends_np = np.concatenate((change, [N])).astype(np.int32)
             use_des = True
@@ -122,9 +293,15 @@ class PackBoost(BaseEstimator, RegressorMixin):
         rep  = (nfeatsets + nfolds - 1) // nfolds
         row  = base.repeat(rep)[:nfeatsets]
         FST  = torch.empty((rounds, nfeatsets, D), dtype=torch.uint8, device=device)
+        # Seed the torch side too: `seed` must fully determine both
+        # schedules (Fsch via numpy above, FST here).
+        generator = torch.Generator(device=device)
+        generator.manual_seed(seed)
         for s in range(rounds):
             for d in range(D):
-                perm = torch.randperm(nfeatsets, device=device)
+                perm = torch.randperm(
+                    nfeatsets, device=device, generator=generator
+                )
                 FST[s, :, d] = row[perm]
         FST = FST.contiguous()
 
@@ -135,7 +312,6 @@ class PackBoost(BaseEstimator, RegressorMixin):
         # ---------- optional validation ----------
         use_val = (Xv is not None) and (Yv is not None)
         if use_val:
-            assert Xv.dtype == np.int8 and Yv.dtype == np.float32
             Nv = int(Xv.shape[0]); self.val_N = Nv
             Xv_t = torch.from_numpy(Xv).to(device=device, dtype=torch.int8)
             XBv  = self.encode_cuts(Xv_t).contiguous()
@@ -219,12 +395,10 @@ class PackBoost(BaseEstimator, RegressorMixin):
                 self.advance_and_predict(Pv, XBv, Lv, Lvn, V, I, tree_set=t)
                 Lv, Lvn = Lvn, Lv
 
-            # (h) callbacks
+            # (h) callbacks (exceptions propagate: silently swallowing
+            # them hides broken logging/early-stopping code)
             for cb in callbacks:
-                try:
-                    cb(self)
-                except Exception:
-                    pass
+                cb(self)
 
             self.tree_set = t + 1
 
@@ -255,21 +429,36 @@ class PackBoost(BaseEstimator, RegressorMixin):
             np.ndarray[int32] if X is numpy, else torch.Tensor[int32] (length N).
         """
         # --- device & inputs ---
+        if not (hasattr(self, "V") and hasattr(self, "I")):
+            raise RuntimeError("Model not fitted: missing V/I")
+        if not (hasattr(self, "tree_set") and self.tree_set > 0):
+            raise RuntimeError("Model has no trees")
+        n_features = getattr(self, "n_features_", None)
+
         device = torch.device(self.device if (self.device != "cuda" or torch.cuda.is_available()) else "cpu")
         if isinstance(X, np.ndarray):
-            assert X.dtype == np.int8, "X must be int8"
+            _validate_X(X, "X", n_features=n_features)
             X_t = torch.from_numpy(X).to(device=device, dtype=torch.int8)
             return_numpy = True
-        else:
-            # torch path
-            assert torch.is_tensor(X) and X.dtype == torch.int8, "X must be torch.int8"
+        elif torch.is_tensor(X):
+            if X.dtype != torch.int8:
+                raise TypeError(f"X must be torch.int8, got {X.dtype}")
+            if X.ndim != 2 or X.shape[0] == 0 or X.shape[1] == 0:
+                raise ValueError(f"X must be 2-D [N, F] non-empty, got {tuple(X.shape)}")
+            if n_features is not None and X.shape[1] != n_features:
+                raise ValueError(
+                    f"X has {X.shape[1]} features, expected {n_features}"
+                )
+            if int(X.min()) < 0 or int(X.max()) > 4:
+                raise ValueError("X values must be binned in [0, 4]")
             X_t = X.to(device=device, dtype=torch.int8, copy=False)
             return_numpy = False
+        else:
+            raise TypeError(
+                f"X must be a numpy array or torch tensor, got {type(X).__name__}"
+            )
 
         N = X_t.shape[0]
-        # guardrails
-        assert hasattr(self, "V") and hasattr(self, "I"), "Model not fitted: missing V/I"
-        assert hasattr(self, "tree_set") and self.tree_set > 0, "Model has no trees"
 
         # --- 1) encode cuts -> packed uint32 words [4F, M] ---
         XB = self.encode_cuts(X_t).contiguous()           # [4F, M] uint32
@@ -285,7 +474,8 @@ class PackBoost(BaseEstimator, RegressorMixin):
         Ln = torch.zeros_like(L)
 
         del X_t
-        torch.cuda.empty_cache()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
         # --- 3) walk trees round-by-round ---
         for k in range(int(self.tree_set)):
@@ -303,7 +493,7 @@ class PackBoost(BaseEstimator, RegressorMixin):
     def encode_cuts(self, X: torch.Tensor) -> torch.Tensor:
         # X: [N, F], int8 expected
         if X.device.type != 'cpu' and torch.cuda.is_available():
-            return kernels.encode_cuts(X.contiguous())
+            return _load_kernels().encode_cuts(X.contiguous())
 
         N, F = X.shape
         M = (N + 31) // 32
@@ -330,7 +520,7 @@ class PackBoost(BaseEstimator, RegressorMixin):
     def et_sample_1b(self, X : Tensor, Fsch : Tensor, round : int) -> Tensor:
         if X.device.type != 'cpu' and torch.cuda.is_available():
             XS = torch.empty((self.nfeatsets, X.shape[1]*32), dtype=torch.uint32, device=X.device)
-            return kernels.et_sample_1b(X.contiguous(), XS.contiguous(), Fsch.contiguous(), round)
+            return _load_kernels().et_sample_1b(X.contiguous(), XS.contiguous(), Fsch.contiguous(), round)
         M = X.shape[1]
         nfeatsets = self.nfeatsets
         Fs = Fsch[round].view(nfeatsets, 32).to(dtype=torch.long, device=X.device)
@@ -338,7 +528,7 @@ class PackBoost(BaseEstimator, RegressorMixin):
 
     def prep_vars(self, L: torch.Tensor, Y: torch.Tensor, P: torch.Tensor):
         if L.is_cuda and torch.cuda.is_available():
-            return kernels.prep_vars(L.contiguous(), Y.contiguous(), P.contiguous())
+            return _load_kernels().prep_vars(L.contiguous(), Y.contiguous(), P.contiguous())
 
         K, Dm, N = L.shape
         max_depth = Dm + 1
@@ -362,7 +552,7 @@ class PackBoost(BaseEstimator, RegressorMixin):
         nfolds, N = LE.shape
         nodes = 1 << max_depth
         if (G.is_cuda or LE.is_cuda) and torch.cuda.is_available():
-            return kernels.h0_sm_butterfly(G.contiguous(), LE.contiguous(), int(max_depth))
+            return _load_kernels().h0_sm_butterfly(G.contiguous(), LE.contiguous(), int(max_depth))
 
         # --- CPU vectorized fallback ---
         H0 = torch.zeros((nfolds, nodes, 2), dtype=torch.int64, device=LE.device)
@@ -401,7 +591,7 @@ class PackBoost(BaseEstimator, RegressorMixin):
             nfeatsets, N = FST.shape[1], LE.shape[1]
             LF = torch.empty((nfeatsets, N), dtype=LE.dtype, device=LE.device)
             # Uses your compiled CUDA kernel; expects contiguous inputs.
-            kernels.repack_trees_for_features(
+            _load_kernels().repack_trees_for_features(
                 FST.contiguous(), LE.contiguous(), LF, int(tree_set)
             )
             return LF.contiguous()
@@ -455,7 +645,7 @@ class PackBoost(BaseEstimator, RegressorMixin):
         # --- GPU fast path ---
         if (XS.is_cuda or Y.is_cuda or LF.is_cuda) and torch.cuda.is_available():
             # Expect your compiled extension to expose kernels.h_sm .to(torch.int32)
-            return kernels.h_sm(XS.contiguous(), Y.contiguous(), LF.contiguous(), int(max_depth))
+            return _load_kernels().h_sm(XS.contiguous(), Y.contiguous(), LF.contiguous(), int(max_depth))
 
         # --- CPU vectorized fallback ---
         dev = XS.device
@@ -561,8 +751,7 @@ class PackBoost(BaseEstimator, RegressorMixin):
             H0.is_cuda or V.is_cuda or I.is_cuda
         )
         if use_cuda and torch.cuda.is_available():
-            from packboost.cuda import kernels
-            kernels.cut_cuda(
+            _load_kernels().cut_cuda(
                 F.contiguous(), FST.contiguous(),
                 H.contiguous(), H0.contiguous(),
                 V, I,
@@ -749,11 +938,9 @@ class PackBoost(BaseEstimator, RegressorMixin):
         K0, Dm, N = L_old.shape
         nodes = I.shape[2]
         depths = min(tree_set + 1, Dm + 1)
-        max_idx= V.shape[2]-1
 
         if use_cuda and torch.cuda.is_available():
-            from packboost.cuda import kernels
-            kernels.advance_and_predict(
+            _load_kernels().advance_and_predict(
                 P.contiguous(), X.contiguous(),
                 L_old.contiguous(), L_new.contiguous(),
                 V.contiguous(), I.contiguous(), int(tree_set)
@@ -796,15 +983,17 @@ class PackBoost(BaseEstimator, RegressorMixin):
 
                 leaf_new = (leaf_prev << 1) | x
                 if depth < Dm:
-                    if L_new.dtype == torch.uint8:
-                        L_new[f, depth] = leaf_new.to(torch.uint8)
-                    elif L_new.dtype == torch.uint16:
-                        L_new[f, depth] = leaf_new.to(torch.uint16)
-                    else:
-                        raise AssertionError("L_new must be uint8 or uint16")
+                    if L_new.dtype not in (torch.uint8, torch.uint16, torch.int16):
+                        raise AssertionError(
+                            "L_new must be uint8, uint16 or int16"
+                        )
+                    L_new[f, depth] = leaf_new.to(L_new.dtype)
 
-                add_idx = (2 * lo + 1 + x).to(torch.long)
-                add_idx=torch.clamp(add_idx, max=max_idx)
+                # V layout written by cut/cut_des: V[2*lo] is the value
+                # of the bit==1 group (H sums v*y), V[2*lo+1] the value
+                # of the bit==0 group.  Hence 1 - x, as in adv.cu.
+                # (The old 1 + x read the *next* node's slot for x == 1.)
+                add_idx = (2 * lo + 1 - x).to(torch.long)
                 P.add_(V[tree_set, f].gather(0, add_idx))
 
         return P, L_new
@@ -833,7 +1022,7 @@ class PackBoost(BaseEstimator, RegressorMixin):
 
         use_cuda = (G.is_cuda or LE.is_cuda or era_ends.is_cuda) and torch.cuda.is_available()
         if use_cuda:
-            return kernels.h0_des(G.contiguous(), LE.contiguous(), era_ends.contiguous(), int(max_depth)).contiguous()
+            return _load_kernels().h0_des(G.contiguous(), LE.contiguous(), era_ends.contiguous(), int(max_depth)).contiguous()
 
         # -------- CPU parity (multi-era) --------
         E = int(era_ends.numel())
@@ -888,7 +1077,7 @@ class PackBoost(BaseEstimator, RegressorMixin):
 
         use_cuda = (XS.is_cuda or Y.is_cuda or LF.is_cuda or era_ends.is_cuda) and torch.cuda.is_available()
         if use_cuda:
-            return kernels.h_des(
+            return _load_kernels().h_des(
                 XS.contiguous(), Y.contiguous(), LF.contiguous(),
                 era_ends.contiguous(), int(max_depth)
             ).contiguous()
@@ -1024,8 +1213,7 @@ class PackBoost(BaseEstimator, RegressorMixin):
     ):
         use_cuda = any(t.is_cuda for t in (F, FST, H, H0, V, I)) and torch.cuda.is_available()
         if use_cuda:
-            from packboost.cuda import kernels
-            kernels.cut_cuda_des(
+            _load_kernels().cut_cuda_des(
                 F.contiguous(), FST.contiguous(),
                 H.contiguous(), H0.contiguous(),     # NOTE: no permute; kernel expects [K0,nodes,E,2]
                 V, I,
@@ -1201,50 +1389,101 @@ class PackBoost(BaseEstimator, RegressorMixin):
 
         return V, I
                             
+    # Version of the save() file format.  Files written before this
+    # field existed are treated as version 0 and still load (they
+    # simply lack n_features / the full hyperparameter config).
+    _FORMAT_VERSION = 1
+
     def save(self, path):
-        """Save with PyTorch's native ZIP compression."""
-        if not path.endswith('.pth'):
-            path = path + '.pth'
-        
+        """Save the fitted model (tensors + config) to ``path`` (.pth)."""
+        if not all(hasattr(self, a) for a in ("V", "I", "FST", "tree_set")):
+            raise RuntimeError("Model not fitted: nothing to save")
+        path = str(path)
+        if not path.endswith(".pth"):
+            path = path + ".pth"
+
         state = {
+            "format_version": self._FORMAT_VERSION,
             "V": self.V.cpu(),
             "I": self.I.cpu(),
             "FST": self.FST.cpu(),
-            "tree_set": self.tree_set,
-            "max_depth": self.max_depth,
-            "nfolds": self.nfolds,
-            "nfeatsets": self.nfeatsets,
+            "tree_set": int(self.tree_set),
+            "max_depth": int(self.max_depth),
+            "nfolds": int(self.nfolds),
+            "nfeatsets": int(self.nfeatsets),
+            "n_features": getattr(self, "n_features_", None),
             "device": self.device,
-            "feature_name" : self.feature_name,
-            "comment" : self.comment,
-            "train_N": getattr(self, 'train_N', None),
+            "feature_name": self.feature_name,
+            "comment": self.comment,
+            "train_N": getattr(self, "train_N", None),
+            "config": {
+                name: getattr(self, name)
+                for name in (
+                    "nfolds", "rounds", "max_depth", "lr", "L2",
+                    "min_child_weight", "min_split_gain", "nfeatsets",
+                    "qgrad_bits", "seed",
+                )
+            },
         }
-        
         torch.save(state, path, _use_new_zipfile_serialization=True)
-        file_size_mb = os.path.getsize(path) / (1024 * 1024)
-        print(f"Saved PackBoost model to {path} ({file_size_mb:.2f} MB)")
-    
-    def load(self, path, device=None):
-        """Load PyTorch compressed format."""
-        if not path.endswith('.pth') and os.path.exists(path + '.pth'):
-            path = path + '.pth'
-        
-        device = device or self.device
-        state = torch.load(path, map_location=device)
-        
-        self.V         = state["V"]
-        self.I         = state["I"]
-        self.FST       = state["FST"]
-        self.tree_set  = state["tree_set"]
-        self.max_depth = state["max_depth"]
-        self.nfolds    = state["nfolds"]
-        self.nfeatsets = state["nfeatsets"]
-        self.device    = device
-        self.feature_name  = state.get("feature_name",None)
-        self.comment = state.get("comment","")
-        self.train_N   = state.get("train_N", None)
-        
-        file_size_mb = os.path.getsize(path) / (1024 * 1024)
-        print(f"Loaded PackBoost model from {path} ({file_size_mb:.2f} MB)")
-        return self
+        return path
 
+    def load(self, path, device=None):
+        """Load a model saved by :meth:`save` (weights-only unpickling)."""
+        path = str(path)
+        if not path.endswith(".pth") and os.path.exists(path + ".pth"):
+            path = path + ".pth"
+
+        device = device or self.device
+        state = torch.load(path, map_location=device, weights_only=True)
+        if not isinstance(state, dict):
+            raise ValueError(f"{path}: not a PackBoost model file")
+        version = state.get("format_version", 0)
+        if version > self._FORMAT_VERSION:
+            raise ValueError(
+                f"{path}: format_version {version} is newer than "
+                f"supported {self._FORMAT_VERSION}"
+            )
+        for key in ("V", "I", "FST", "tree_set", "max_depth", "nfolds"):
+            if key not in state:
+                raise ValueError(f"{path}: missing {key!r} in model file")
+
+        V, I, FST = state["V"], state["I"], state["FST"]
+        max_depth, nfolds = int(state["max_depth"]), int(state["nfolds"])
+        nodes = (1 << max_depth) - 1
+        if V.ndim != 3 or V.shape[1] != nfolds or V.shape[2] != 2 * nodes:
+            raise ValueError(
+                f"{path}: V shape {tuple(V.shape)} inconsistent with "
+                f"nfolds={nfolds}, max_depth={max_depth}"
+            )
+        if I.shape != (V.shape[0], nfolds, nodes):
+            raise ValueError(
+                f"{path}: I shape {tuple(I.shape)} inconsistent with V"
+            )
+        if FST.ndim != 3 or FST.shape[0] != V.shape[0] or FST.shape[2] != max_depth:
+            raise ValueError(
+                f"{path}: FST shape {tuple(FST.shape)} inconsistent with V"
+            )
+        if not 0 < int(state["tree_set"]) <= V.shape[0]:
+            raise ValueError(
+                f"{path}: tree_set {state['tree_set']} outside "
+                f"[1, {V.shape[0]}]"
+            )
+
+        self.V = V
+        self.I = I
+        self.FST = FST
+        self.tree_set = int(state["tree_set"])
+        self.max_depth = max_depth
+        self.nfolds = nfolds
+        self.nfeatsets = int(state.get("nfeatsets", FST.shape[1]))
+        self.device = device
+        self.feature_name = state.get("feature_name", None)
+        self.comment = state.get("comment", "")
+        self.train_N = state.get("train_N", None)
+        if state.get("n_features") is not None:
+            self.n_features_ = int(state["n_features"])
+        for name, value in (state.get("config") or {}).items():
+            if name in self.get_params():
+                setattr(self, name, value)
+        return self
