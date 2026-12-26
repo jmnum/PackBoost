@@ -38,7 +38,8 @@ def timed(depth, use_des):
 
 print(json.dumps({"gpu": torch.cuda.get_device_name(0), "N": N,
                   "F": F, "rounds": ROUNDS}))
-for depth in (7, 8, 9, 10):
+DEPTHS = [int(d) for d in sys.argv[3].split(",")] if len(sys.argv) > 3 else [7, 8, 9, 10]
+for depth in DEPTHS:
     for use_des in (False, True):
         dt = timed(depth, use_des)
         print(json.dumps({"depth": depth, "des": use_des,
