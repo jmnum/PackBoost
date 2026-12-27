@@ -1430,17 +1430,26 @@ class PackBoost(BaseEstimator, RegressorMixin):
                     else:
                         dir_score = 0.0
 
-                    # classic pooled gain S using lane-local left and parent pooled across eras
-                    G0_tot = G0.sum().item()
-                    N0_tot = N0.sum().item()
-                    GT_tot = GT.sum().item()
-                    HT_tot = HT.sum().item()
-                    G1_tot = GT_tot - G0_tot
-                    N1_tot = HT_tot - N0_tot
+                    # Classic pooled gain S, in float32 arithmetic
+                    # matching the CUDA kernel operation for
+                    # operation (sequential era accumulation,
+                    # float32 division/products). Python float64
+                    # here drifted V by 1 on ~7/4088 entries at
+                    # D=9 (qscale*V near an integer).
+                    f32 = np.float32
+                    G0_tot = f32(0.0); N0_tot = f32(0.0)
+                    GT_tot = f32(0.0); HT_tot = f32(0.0)
+                    for e in range(E):
+                        G0_tot = f32(G0_tot + f32(G0[e].item()))
+                        N0_tot = f32(N0_tot + f32(N0[e].item()))
+                        GT_tot = f32(GT_tot + f32(GT[e].item()))
+                        HT_tot = f32(HT_tot + f32(HT[e].item()))
+                    G1_tot = f32(GT_tot - G0_tot)
+                    N1_tot = f32(HT_tot - N0_tot)
 
-                    V0f = (G0_tot / (N0_tot + L2n)) if N0_tot > 0.0 else 0.0
-                    V1f = (G1_tot / (N1_tot + L2n)) if N1_tot > 0.0 else 0.0
-                    S    = (G0_tot * V0f) + (G1_tot * V1f)
+                    V0f = f32(G0_tot / f32(N0_tot + f32(L2n))) if N0_tot > 0.0 else f32(0.0)
+                    V1f = f32(G1_tot / f32(N1_tot + f32(L2n))) if N1_tot > 0.0 else f32(0.0)
+                    S    = f32(f32(G0_tot * V0f) + f32(G1_tot * V1f))
 
                     # min_child_weight / min_split_gain gating (match CUDA semantics)
                     if use_min_child:
@@ -1468,10 +1477,10 @@ class PackBoost(BaseEstimator, RegressorMixin):
                         best_dir  [lane, f] = dir_score
                         best_sbits[lane, f] = S_bits
                         best_vl   [lane, f] = int(
-                            torch.trunc(torch.tensor(qsn * V0f, device=device)).item()
+                            np.trunc(np.float32(qsn) * V0f)
                         )
                         best_vr   [lane, f] = int(
-                            torch.trunc(torch.tensor(qsn * V1f, device=device)).item()
+                            np.trunc(np.float32(qsn) * V1f)
                         )
                         best_k    [lane, f] = k
 

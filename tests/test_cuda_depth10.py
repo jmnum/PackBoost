@@ -97,7 +97,8 @@ def test_deep_prep_repack_h0_h_cut_adv_parity(D):
                             V_ref.cuda(), I_adv.cuda(), rounds - 1)
     torch.testing.assert_close(P_out.cpu(), P_ref, rtol=0, atol=0)
     torch.testing.assert_close(L_new_out.cpu(), L_new_ref, rtol=0, atol=0)
-    assert int(L_new_ref.max()) > 255  # uint16 leaf codes really used
+    # torch has no uint16 max reduction; cast first.
+    assert int(L_new_ref.to(torch.int32).max()) > 255
 
 
 @pytest.mark.parametrize("D", [9, 10])
