@@ -79,12 +79,23 @@ def _load_extension() -> ModuleType:
     if arch:
         cuda_flags.append(f"-gencode=arch=compute_{arch},code=sm_{arch}")
     os.environ.setdefault("MAX_JOBS", str(os.cpu_count() or 4))
+    # torch's load() does not create build_directory: its FileBaton
+    # opens <build_directory>/lock with O_CREAT|O_EXCL and raises
+    # FileNotFoundError when the directory does not exist yet
+    # (observed on Kaggle with PACKBOOST_BUILD_DIR=/kaggle/working/pb_build).
+    # Create it, and TORCH_EXTENSIONS_DIR when set, before load().
+    build_directory = os.environ.get("PACKBOOST_BUILD_DIR") or None
+    if build_directory:
+        os.makedirs(build_directory, exist_ok=True)
+    torch_extensions_dir = os.environ.get("TORCH_EXTENSIONS_DIR")
+    if torch_extensions_dir:
+        os.makedirs(torch_extensions_dir, exist_ok=True)
     return load(
         name="packboost_cuda_kernels",
         sources=sources,
         extra_cflags=["-O2"],
         extra_cuda_cflags=cuda_flags,
-        build_directory=os.environ.get("PACKBOOST_BUILD_DIR") or None,
+        build_directory=build_directory,
         verbose=os.environ.get("PACKBOOST_VERBOSE_BUILD") == "1",
     )
 
