@@ -67,12 +67,25 @@ def _load_extension() -> ModuleType:
     if platform.system() == "Windows":
         init_msvc_env()
 
+    # Compile only for the installed GPU architecture: without an
+    # explicit gencode, nvcc builds for every architecture torch
+    # knows, which made first import CPU-bound for many minutes
+    # (GPU 0%) on Kaggle T4. PACKBOOST_CUDA_ARCH="75" overrides.
+    arch = os.environ.get("PACKBOOST_CUDA_ARCH")
+    if not arch and torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability(0)
+        arch = f"{major}{minor}"
+    cuda_flags = ["-O2"]
+    if arch:
+        cuda_flags.append(f"-gencode=arch=compute_{arch},code=sm_{arch}")
+    os.environ.setdefault("MAX_JOBS", str(os.cpu_count() or 4))
     return load(
         name="packboost_cuda_kernels",
         sources=sources,
-        extra_cflags=["-O3"],
-        extra_cuda_cflags=["-O3"],
-        verbose=False,
+        extra_cflags=["-O2"],
+        extra_cuda_cflags=cuda_flags,
+        build_directory=os.environ.get("PACKBOOST_BUILD_DIR") or None,
+        verbose=os.environ.get("PACKBOOST_VERBOSE_BUILD") == "1",
     )
 
 
