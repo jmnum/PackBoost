@@ -250,17 +250,22 @@ __global__ void _h_des_deep(
 __device__ __forceinline__ void flush_matched(
     unsigned peers, int lane, int g, int64_t* sum_addr, int64_t* cnt_addr)
 {
-    if (lane != __ffs((int)peers) - 1) return;
+    // Every lane in the peer group must reach the shuffles: an
+    // early return by non-leader lanes before __shfl_sync with a
+    // full mask deadlocks the warp (h0 hang, D=9, T4). Shuffle
+    // with the peer mask itself -- all peer lanes execute this
+    // same loop the same number of times -- and let only the
+    // leader write.
+    const unsigned mask = peers;
     int64_t sum = 0;
-    int64_t cnt = 0;
     while (peers) {
         const int src = __ffs((int)peers) - 1;
         peers &= peers - 1;
-        sum += __shfl_sync(0xFFFFFFFFu, g, src);
-        cnt += 1;
+        sum += __shfl_sync(mask, g, src);
     }
+    if (lane != __ffs((int)mask) - 1) return;
     atomic_add_i64(sum_addr, sum);
-    atomic_add_i64(cnt_addr, cnt);
+    atomic_add_i64(cnt_addr, (int64_t)__popc(mask));
 }
 
 __global__ void _h0_deep(
