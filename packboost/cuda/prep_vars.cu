@@ -87,22 +87,30 @@ prep_vars(torch::Tensor L,  // [K, Dm, N], uint8 (D<=8) or uint16 (D>8)
     // Grab stream
     auto stream = at::cuda::getCurrentCUDAStream();
   
-    // Launch with matching unsigned pointer type
-    const uint8_t* Lp = L.data_ptr<uint8_t>();
+    // Launch with matching unsigned pointer types: leaf codes are
+    // uint8 for max_depth <= 8 and uint16 for max_depth 9..10.
     const int32_t* Yp = Y.data_ptr<int32_t>();
     const int32_t* Pp = P.data_ptr<int32_t>();
     int16_t*       Gp = G.data_ptr<int16_t>();
-  
+
     if (max_depth > 8) {
-      // LE dtype is kInt64 in Tensor; reinterpret as uint64_t* for kernel
-      auto* LEp = reinterpret_cast<uint64_t*>(LE.data_ptr<uint64_t>());
-      _prep_vars<uint64_t><<<grid, block, 0, stream.stream()>>>(Lp, LEp, Yp, Pp, Gp, nfolds, max_depth, N, stride);
+      TORCH_CHECK(L.scalar_type() == torch::kUInt16,
+                  "L must be uint16 for max_depth > 8");
+      const uint16_t* Lp = L.data_ptr<uint16_t>();
+      auto* LEp = LE.data_ptr<uint64_t>();
+      _prep_vars<uint16_t, uint64_t><<<grid, block, 0, stream.stream()>>>(Lp, LEp, Yp, Pp, Gp, nfolds, max_depth, N, stride);
     } else if (max_depth > 6) {
-      auto* LEp = reinterpret_cast<uint32_t*>(LE.data_ptr<uint32_t>());
-      _prep_vars<uint32_t><<<grid, block, 0, stream.stream()>>>(Lp, LEp, Yp, Pp, Gp, nfolds, max_depth, N, stride);
+      TORCH_CHECK(L.scalar_type() == torch::kByte,
+                  "L must be uint8 for max_depth <= 8");
+      const uint8_t* Lp = L.data_ptr<uint8_t>();
+      auto* LEp = LE.data_ptr<uint32_t>();
+      _prep_vars<uint8_t, uint32_t><<<grid, block, 0, stream.stream()>>>(Lp, LEp, Yp, Pp, Gp, nfolds, max_depth, N, stride);
     } else {
-      auto* LEp = reinterpret_cast<uint16_t*>(LE.data_ptr<uint16_t>());
-      _prep_vars<uint16_t><<<grid, block, 0, stream.stream()>>>(Lp, LEp, Yp, Pp, Gp, nfolds, max_depth, N, stride);
+      TORCH_CHECK(L.scalar_type() == torch::kByte,
+                  "L must be uint8 for max_depth <= 8");
+      const uint8_t* Lp = L.data_ptr<uint8_t>();
+      auto* LEp = LE.data_ptr<uint16_t>();
+      _prep_vars<uint8_t, uint16_t><<<grid, block, 0, stream.stream()>>>(Lp, LEp, Yp, Pp, Gp, nfolds, max_depth, N, stride);
     }
   
     const auto err = cudaGetLastError();
