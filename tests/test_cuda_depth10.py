@@ -82,23 +82,28 @@ def test_deep_prep_repack_h0_h_cut_adv_parity(D):
     torch.testing.assert_close(V_out.cpu(), V_ref, rtol=0, atol=0)
     torch.testing.assert_close(I_out.cpu(), I_ref, rtol=0, atol=0)
 
-    # advance_and_predict with uint16 leaves, full-depth tree_set.
+    # advance_and_predict with uint16 leaves. tree_set must reach
+    # full depth (depths = tree_set + 1) for the deepest stored
+    # leaf level to be written; rounds=3 only grew 3 levels.
     R, M = 4096, (N + 31) // 32
     X = torch.randint(0, 2**32, (R, M), dtype=torch.int64).to(torch.uint32)
-    I_adv = torch.randint(0, R, (rounds, K0, nodes)).to(torch.uint16)
+    V_adv = torch.randint(-1000, 1000, (D, K0, 2 * nodes), dtype=torch.int32)
+    I_adv = torch.randint(0, R, (D, K0, nodes)).to(torch.uint16)
     P_ref = torch.zeros(N, dtype=torch.int32)
     L_old = _leaf_codes(K0, D, N, seed=D + 5)
     L_new_ref = torch.zeros_like(L_old)
     L_new_out = torch.zeros_like(L_old, device="cuda")
     CPU.advance_and_predict(P_ref, X, L_old.clone(), L_new_ref,
-                            V_ref, I_adv, rounds - 1)
+                            V_adv, I_adv, D - 1)
     P_out = torch.zeros(N, dtype=torch.int32, device="cuda")
     GPU.advance_and_predict(P_out, X.cuda(), L_old.cuda(), L_new_out,
-                            V_ref.cuda(), I_adv.cuda(), rounds - 1)
+                            V_adv.cuda(), I_adv.cuda(), D - 1)
     torch.testing.assert_close(P_out.cpu(), P_ref, rtol=0, atol=0)
     torch.testing.assert_close(L_new_out.cpu(), L_new_ref, rtol=0, atol=0)
-    # torch has no uint16 max reduction; cast first.
-    assert int(L_new_ref.to(torch.int32).max()) > 255
+    # Deepest stored level (D-1) codes reach 2^(D-1)-1: 255 at
+    # D=9, 511 at D=10 (uint16 really used). torch has no uint16
+    # max reduction; cast first.
+    assert int(L_new_ref.to(torch.int32).max()) > (1 << (D - 2)) - 1
 
 
 @pytest.mark.parametrize("D", [9, 10])

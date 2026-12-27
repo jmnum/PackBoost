@@ -94,11 +94,20 @@ prep_vars(torch::Tensor L,  // [K, Dm, N], uint8 (D<=8) or uint16 (D>8)
     int16_t*       Gp = G.data_ptr<int16_t>();
 
     if (max_depth > 8) {
-      TORCH_CHECK(L.scalar_type() == torch::kUInt16,
-                  "L must be uint16 for max_depth > 8");
-      const uint16_t* Lp = L.data_ptr<uint16_t>();
+      // Dispatch on the leaf dtype, not the depth: historical
+      // callers pass uint8 L even at Dm=10 (codes truncated to
+      // 8 bits, fields masked per depth in the kernel), while
+      // depth 9..10 training passes uint16.
       auto* LEp = LE.data_ptr<uint64_t>();
-      _prep_vars<uint16_t, uint64_t><<<grid, block, 0, stream.stream()>>>(Lp, LEp, Yp, Pp, Gp, nfolds, max_depth, N, stride);
+      if (L.scalar_type() == torch::kUInt16) {
+        const uint16_t* Lp = L.data_ptr<uint16_t>();
+        _prep_vars<uint16_t, uint64_t><<<grid, block, 0, stream.stream()>>>(Lp, LEp, Yp, Pp, Gp, nfolds, max_depth, N, stride);
+      } else {
+        TORCH_CHECK(L.scalar_type() == torch::kByte,
+                    "L must be uint8 or uint16");
+        const uint8_t* Lp = L.data_ptr<uint8_t>();
+        _prep_vars<uint8_t, uint64_t><<<grid, block, 0, stream.stream()>>>(Lp, LEp, Yp, Pp, Gp, nfolds, max_depth, N, stride);
+      }
     } else if (max_depth > 6) {
       TORCH_CHECK(L.scalar_type() == torch::kByte,
                   "L must be uint8 for max_depth <= 8");
